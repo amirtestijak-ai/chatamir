@@ -14,7 +14,7 @@ import sqlite3
 import time
 
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
-from telegram import ReplyKeyboardMarkup, Update
+from telegram import KeyboardButton as KBtn, ReplyKeyboardMarkup, Update
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE TABLE IF NOT EXISTS pairs(user INTEGER PRIMARY KEY, partner INTEGER);
 CREATE TABLE IF NOT EXISTS queue(user INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS channels(username TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS button_styles(key TEXT PRIMARY KEY, style TEXT NOT NULL DEFAULT 'primary');
 """)
 
 
@@ -77,21 +78,43 @@ B_LINK, B_RANDOM, B_SETTINGS, B_HELP = "🔗 لینک ناشناس من", "🎲 
 B_ADMIN, B_CANCEL, B_END = "🛠 پنل مدیریت", "❌ انصراف", "⛔️ پایان چت"
 
 
+# Button colors are stored in SQLite and can be changed from the admin panel.
+BUTTON_LABELS = {
+    "link": B_LINK, "random": B_RANDOM, "settings": B_SETTINGS,
+    "help": B_HELP, "admin": B_ADMIN, "cancel": B_CANCEL, "end": B_END,
+}
+BUTTON_COLORS = {"primary": "آبی", "success": "سبز", "danger": "قرمز"}
+
+def button_style(key):
+    row = one("SELECT style FROM button_styles WHERE key=?", key)
+    return row["style"] if row and row["style"] in BUTTON_COLORS else "primary"
+
+def styled_button(key):
+    return KBtn(BUTTON_LABELS[key], style=button_style(key))
+
 def main_kb(uid):
-    rows = [[B_LINK, B_RANDOM], [B_SETTINGS, B_HELP]]
+    rows = [[styled_button("link"), styled_button("random")],
+            [styled_button("settings"), styled_button("help")]]
     if is_admin(uid):
-        rows.append([B_ADMIN])
+        rows.append([styled_button("admin")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
+def cancel_kb():
+    return ReplyKeyboardMarkup([[styled_button("cancel")]], resize_keyboard=True)
 
-CANCEL_KB = ReplyKeyboardMarkup([[B_CANCEL]], resize_keyboard=True)
-END_KB = ReplyKeyboardMarkup([[B_END]], resize_keyboard=True)
+def end_kb():
+    return ReplyKeyboardMarkup([[styled_button("end")]], resize_keyboard=True)
+
+def button_color_kb():
+    rows = [[Btn(f"{BUTTON_LABELS[k]} — {BUTTON_COLORS[button_style(k)]}", callback_data=f"a:pickcolor:{k}")]
+            for k in BUTTON_LABELS]
+    return Markup(rows)
 
 
 def msg_buttons(mid):
     return Markup([
-        [Btn("✍️ پاسخ", callback_data=f"reply:{mid}"), Btn("👁 دیدم", callback_data=f"seen:{mid}")],
-        [Btn("🚫 بلاک", callback_data=f"block:{mid}"), Btn("⚠️ گزارش", callback_data=f"report:{mid}")],
+        [Btn("✍️ پاسخ", callback_data=f"reply:{mid}", style="primary"), Btn("👁 دیدم", callback_data=f"seen:{mid}", style="success")],
+        [Btn("🚫 بلاک", callback_data=f"block:{mid}", style="danger"), Btn("⚠️ گزارش", callback_data=f"report:{mid}", style="danger")],
     ])
 
 
@@ -100,6 +123,7 @@ def admin_kb(uid):
         [Btn("📊 آمار", callback_data="a:stats"), Btn("📣 پیام همگانی", callback_data="a:broadcast")],
         [Btn("⛔️ مسدود کردن", callback_data="a:ban"), Btn("✅ رفع مسدودی", callback_data="a:unban")],
         [Btn("⚠️ گزارش‌ها", callback_data="a:reports"), Btn("📢 عضویت اجباری", callback_data="a:channels")],
+        [Btn("🎨 رنگ دکمه‌ها", callback_data="a:buttoncolors")],
     ]
     if uid == OWNER_ID:
         rows.append([Btn("➕ افزودن ادمین", callback_data="a:addadmin"),
@@ -149,11 +173,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("state", None)
     code = context.user_data.pop("pending", None)
     if partner_of(uid):
-        await update.message.reply_text("اول چت تصادفی را تمام کن.", reply_markup=END_KB)
+        await update.message.reply_text("اول چت تصادفی را تمام کن.", reply_markup=end_kb())
         return
     q("DELETE FROM queue WHERE user=?", uid)
     if not code:
-        await update.message.reply_text("سلام 👋 به چت ناشناس خوش اومدی!", reply_markup=main_kb(uid))
+        await update.message.reply_text(
+            "🖤 به دنیای چت ناشناس خوش اومدی!\n\n"
+            "اینجا می‌تونی بدون اینکه هویتت مشخص بشه پیام بفرستی،\n"
+            "از لینک اختصاصی خودت پیام ناشناس بگیری یا با یک نفر تصادفی چت کنی.\n\n"
+            "✨ آماده‌ای؟ از دکمه‌های پایین شروع کن.", reply_markup=main_kb(uid))
         return
     target = one("SELECT * FROM users WHERE code=?", code)
     if not target:
@@ -166,7 +194,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = ("send", target["id"])
         await update.message.reply_text(
             "💌 پیامت رو بنویس (متن، عکس، ویس، ویدیو، استیکر...). ناشناس می‌رسه.",
-            reply_markup=CANCEL_KB)
+            reply_markup=cancel_kb())
         return
     await update.message.reply_text(text, reply_markup=main_kb(uid))
 
@@ -197,7 +225,7 @@ async def join_random(update, context):
                    AND user NOT IN (SELECT id FROM users WHERE banned=1) LIMIT 1""", uid, uid, uid)
     if not other:
         q("INSERT OR IGNORE INTO queue VALUES(?)", uid)
-        await update.message.reply_text("⏳ دنبال یه نفر می‌گردم...", reply_markup=END_KB)
+        await update.message.reply_text("⏳ دنبال یه نفر می‌گردم...", reply_markup=end_kb())
         return
     pid = other["user"]
     q("DELETE FROM queue WHERE user IN (?,?)", uid, pid)
@@ -207,7 +235,7 @@ async def join_random(update, context):
         context.application.user_data[user].pop("state", None)
         try:
             await context.bot.send_message(
-                user, "✅ وصل شدی! برای گزارش طرف مقابل /report بزن.", reply_markup=END_KB)
+                user, "✅ وصل شدی! برای گزارش طرف مقابل /report بزن.", reply_markup=end_kb())
         except TelegramError:
             pass
 
@@ -391,7 +419,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 note = "اول چت تصادفی رو تموم کن."
             else:
                 context.user_data["state"] = ("reply", m["id"])
-                await say("پاسخت رو بنویس:", reply_markup=CANCEL_KB)
+                await say("پاسخت رو بنویس:", reply_markup=cancel_kb())
         elif action == "seen":
             if not m["seen"]:
                 q("UPDATE messages SET seen=1 WHERE id=?", m["id"])
@@ -418,44 +446,66 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q("DELETE FROM blocks WHERE owner=?", uid)
             note = "همه رفع بلاک شدن."
     elif action == "a" and is_admin(uid):
-        prompts = {"broadcast": "پیام همگانی رو بفرست:", "ban": "آیدی عددی کاربر:",
-                   "unban": "آیدی عددی کاربر:", "addadmin": "آیدی عددی ادمین جدید:",
-                   "deladmin": "آیدی عددی ادمین:", "addchannel": "یوزرنیم کانال (مثلا @mychannel):",
-                   "delchannel": "یوزرنیم کانال برای حذف:"}
-        owner_only = ("addadmin", "deladmin", "admins")
-        if value in owner_only and uid != OWNER_ID:
-            note = "فقط مالک ربات."
-        elif value in prompts:
-            if partner_of(uid):
-                note = "اول چت تصادفی رو تموم کن."
+        if value == "buttoncolors":
+            await say("🎨 تنظیم رنگ دکمه‌ها\n\nدکمه‌ای که می‌خوای رنگش رو عوض کنی انتخاب کن:", reply_markup=button_color_kb())
+        elif value.startswith("pickcolor:"):
+            key = value.split(":", 1)[1]
+            if key not in BUTTON_LABELS:
+                note = "دکمه معتبر نیست."
             else:
-                context.user_data["state"] = ("admin", value)
-                await say(prompts[value], reply_markup=CANCEL_KB)
-        elif value == "stats":
-            count = lambda sql: one(sql)[0]
-            await say(f"👤 کاربران: {count('SELECT COUNT(*) FROM users')}\n"
-                      f"✉️ پیام‌ها: {count('SELECT COUNT(*) FROM messages')}\n"
-                      f"⛔️ مسدود: {count('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
-                      f"⚠️ گزارش باز: {count('SELECT COUNT(*) FROM messages WHERE reported=1')}")
-        elif value == "admins":
-            ids = [str(r["id"]) for r in db.execute("SELECT id FROM admins")]
-            await say("\n".join(ids) or "ادمینی اضافه نشده.")
-        elif value == "channels":
-            names = [r["username"] for r in db.execute("SELECT username FROM channels")]
-            await say("کانال‌ها: " + (" ".join(names) or "هیچی"), reply_markup=Markup([[
-                Btn("➕ افزودن", callback_data="a:addchannel"),
-                Btn("➖ حذف", callback_data="a:delchannel")]]))
-        elif value == "reports":
-            rows = db.execute("SELECT * FROM messages WHERE reported=1 LIMIT 5").fetchall()
-            if not rows:
-                await say("گزارشی نیست.")
-            for m in rows:
-                buttons = Markup([[Btn("⛔️ مسدود کن", callback_data=f"r:ban:{m['id']}"),
-                                   Btn("رد گزارش", callback_data=f"r:skip:{m['id']}")]])
-                try:
-                    await context.bot.copy_message(uid, m["sender"], m["src_msg"], reply_markup=buttons)
-                except TelegramError:
-                    await say(f"گزارش #{m['id']} (متن در دسترس نیست)", reply_markup=buttons)
+                colors = Markup([[
+                    Btn("🔵 آبی", callback_data=f"a:setcolor:{key}:primary"),
+                    Btn("🟢 سبز", callback_data=f"a:setcolor:{key}:success"),
+                    Btn("🔴 قرمز", callback_data=f"a:setcolor:{key}:danger"),
+                ]])
+                await say(f"رنگ جدید برای «{BUTTON_LABELS[key]}» رو انتخاب کن:", reply_markup=colors)
+        elif value.startswith("setcolor:"):
+            parts = value.split(":")
+            if len(parts) == 3 and parts[1] in BUTTON_LABELS and parts[2] in BUTTON_COLORS:
+                q("INSERT OR REPLACE INTO button_styles(key, style) VALUES(?,?)", parts[1], parts[2])
+                note = f"رنگ «{BUTTON_LABELS[parts[1]]}» روی {BUTTON_COLORS[parts[2]]} تنظیم شد."
+                await say(note, reply_markup=main_kb(uid))
+            else:
+                note = "تنظیم رنگ نامعتبره."
+        else:
+            prompts = {"broadcast": "پیام همگانی رو بفرست:", "ban": "آیدی عددی کاربر:",
+                       "unban": "آیدی عددی کاربر:", "addadmin": "آیدی عددی ادمین جدید:",
+                       "deladmin": "آیدی عددی ادمین:", "addchannel": "یوزرنیم کانال (مثلا @mychannel):",
+                       "delchannel": "یوزرنیم کانال برای حذف:"}
+            owner_only = ("addadmin", "deladmin", "admins")
+            if value in owner_only and uid != OWNER_ID:
+                note = "فقط مالک ربات."
+            elif value in prompts:
+                if partner_of(uid):
+                    note = "اول چت تصادفی رو تموم کن."
+                else:
+                    context.user_data["state"] = ("admin", value)
+                    await say(prompts[value], reply_markup=cancel_kb())
+            elif value == "stats":
+                count = lambda sql: one(sql)[0]
+                await say(f"👤 کاربران: {count('SELECT COUNT(*) FROM users')}\n"
+                          f"✉️ پیام‌ها: {count('SELECT COUNT(*) FROM messages')}\n"
+                          f"⛔️ مسدود: {count('SELECT COUNT(*) FROM users WHERE banned=1')}\n"
+                          f"⚠️ گزارش باز: {count('SELECT COUNT(*) FROM messages WHERE reported=1')}")
+            elif value == "admins":
+                ids = [str(r["id"]) for r in db.execute("SELECT id FROM admins")]
+                await say("\n".join(ids) or "ادمینی اضافه نشده.")
+            elif value == "channels":
+                names = [r["username"] for r in db.execute("SELECT username FROM channels")]
+                await say("کانال‌ها: " + (" ".join(names) or "هیچی"), reply_markup=Markup([[
+                    Btn("➕ افزودن", callback_data="a:addchannel"),
+                    Btn("➖ حذف", callback_data="a:delchannel")]]))
+            elif value == "reports":
+                rows = db.execute("SELECT * FROM messages WHERE reported=1 LIMIT 5").fetchall()
+                if not rows:
+                    await say("گزارشی نیست.")
+                for m in rows:
+                    buttons = Markup([[Btn("⛔️ مسدود کن", callback_data=f"r:ban:{m['id']}"),
+                                       Btn("رد گزارش", callback_data=f"r:skip:{m['id']}")]])
+                    try:
+                        await context.bot.copy_message(uid, m["sender"], m["src_msg"], reply_markup=buttons)
+                    except TelegramError:
+                        await say(f"گزارش #{m['id']} (متن در دسترس نیست)", reply_markup=buttons)
     elif action == "r" and is_admin(uid):
         verdict, mid = value.split(":")
         m = one("SELECT * FROM messages WHERE id=?", int(mid))
