@@ -14,7 +14,7 @@ import sqlite3
 import time
 
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
-from telegram import KeyboardButton as KBtn, ReplyKeyboardMarkup, Update
+from telegram import ReplyKeyboardMarkup, Update
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
@@ -28,7 +28,7 @@ db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, code TEXT UNIQUE, banned INTEGER DEFAULT 0,
-  receiving INTEGER DEFAULT 1, created INTEGER);
+  receiving INTEGER DEFAULT 1, created INTEGER, global_mode INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS blocks(owner INTEGER, blocked INTEGER, PRIMARY KEY(owner, blocked));
 CREATE TABLE IF NOT EXISTS messages(
@@ -36,9 +36,18 @@ CREATE TABLE IF NOT EXISTS messages(
   src_msg INTEGER, seen INTEGER DEFAULT 0, reported INTEGER DEFAULT 0, created INTEGER);
 CREATE TABLE IF NOT EXISTS pairs(user INTEGER PRIMARY KEY, partner INTEGER);
 CREATE TABLE IF NOT EXISTS queue(user INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS reveals(user INTEGER PRIMARY KEY, partner INTEGER);
 CREATE TABLE IF NOT EXISTS channels(username TEXT PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS button_styles(key TEXT PRIMARY KEY, style TEXT NOT NULL DEFAULT 'primary');
+CREATE TABLE IF NOT EXISTS bot_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO bot_settings(key, value) VALUES('enabled', '1');
+CREATE TABLE IF NOT EXISTS labels(key TEXT PRIMARY KEY, text TEXT);
+CREATE TABLE IF NOT EXISTS buttons(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT UNIQUE, chat INTEGER, msg INTEGER);
 """)
+# دیتابیس‌های قدیمی ستون حالت جهانی را ندارند
+if "global_mode" not in [c["name"] for c in db.execute("PRAGMA table_info(users)")]:
+    db.execute("ALTER TABLE users ADD COLUMN global_mode INTEGER DEFAULT 0")
+    db.commit()
 
 
 def q(sql, *args):
@@ -64,6 +73,15 @@ def is_admin(uid):
     return uid == OWNER_ID or one("SELECT 1 FROM admins WHERE id=?", uid) is not None
 
 
+def bot_enabled():
+    row = one("SELECT value FROM bot_settings WHERE key='enabled'")
+    return bool(row and row["value"] == "1")
+
+def set_bot_enabled(enabled):
+    q("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('enabled', ?)",
+      "1" if enabled else "0")
+
+
 def is_blocked(owner, sender):
     return one("SELECT 1 FROM blocks WHERE owner=? AND blocked=?", owner, sender) is not None
 
@@ -74,47 +92,42 @@ def partner_of(uid):
 
 
 # ---------- کیبوردها ----------
+B_GLOBAL_ON, B_GLOBAL_OFF = "🌍 حالت جهانی: روشن ✅", "🌍 حالت جهانی: خاموش ❌"
 B_LINK, B_RANDOM, B_SETTINGS, B_HELP = "🔗 لینک ناشناس من", "🎲 چت تصادفی", "⚙️ تنظیمات", "❓ راهنما"
 B_ADMIN, B_CANCEL, B_END = "🛠 پنل مدیریت", "❌ انصراف", "⛔️ پایان چت"
+B_REVEAL = "🎭 رونمایی"
+LABEL_KEYS = ("B_REVEAL", "B_LINK", "B_RANDOM", "B_GLOBAL_ON", "B_GLOBAL_OFF", "B_SETTINGS",
+              "B_HELP", "B_ADMIN", "B_CANCEL", "B_END")
 
-
-# Button colors are stored in SQLite and can be changed from the admin panel.
-BUTTON_LABELS = {
-    "link": B_LINK, "random": B_RANDOM, "settings": B_SETTINGS,
-    "help": B_HELP, "admin": B_ADMIN, "cancel": B_CANCEL, "end": B_END,
-}
-BUTTON_COLORS = {"primary": "آبی", "success": "سبز", "danger": "قرمز"}
-
-def button_style(key):
-    row = one("SELECT style FROM button_styles WHERE key=?", key)
-    return row["style"] if row and row["style"] in BUTTON_COLORS else "primary"
-
-def styled_button(key):
-    return KBtn(BUTTON_LABELS[key], style=button_style(key))
 
 def main_kb(uid):
-    rows = [[styled_button("link"), styled_button("random")],
-            [styled_button("settings"), styled_button("help")]]
+    glob = B_GLOBAL_ON if get_user(uid)["global_mode"] else B_GLOBAL_OFF
+    rows = [[B_LINK, B_RANDOM], [glob], [B_SETTINGS, B_HELP]]
+    custom = [b["text"] for b in db.execute("SELECT text FROM buttons ORDER BY id")]
+    rows += [custom[i:i + 2] for i in range(0, len(custom), 2)]
     if is_admin(uid):
-        rows.append([styled_button("admin")])
+        rows.append([B_ADMIN])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
-def cancel_kb():
-    return ReplyKeyboardMarkup([[styled_button("cancel")]], resize_keyboard=True)
 
-def end_kb():
-    return ReplyKeyboardMarkup([[styled_button("end")]], resize_keyboard=True)
+def load_labels():
+    """نام‌هایی که ادمین عوض کرده را روی دکمه‌ها اعمال می‌کند."""
+    global CANCEL_KB, WAIT_KB, CHAT_KB
+    for row in db.execute("SELECT key, text FROM labels").fetchall():
+        if row["key"] in LABEL_KEYS:
+            globals()[row["key"]] = row["text"]
+    CANCEL_KB = ReplyKeyboardMarkup([[B_CANCEL]], resize_keyboard=True)
+    WAIT_KB = ReplyKeyboardMarkup([[B_END]], resize_keyboard=True)  # در صف انتظار
+    CHAT_KB = ReplyKeyboardMarkup([[B_REVEAL], [B_END]], resize_keyboard=True)  # وسط چت
 
-def button_color_kb():
-    rows = [[Btn(f"{BUTTON_LABELS[k]} — {BUTTON_COLORS[button_style(k)]}", callback_data=f"a:pickcolor:{k}")]
-            for k in BUTTON_LABELS]
-    return Markup(rows)
+
+load_labels()
 
 
 def msg_buttons(mid):
     return Markup([
-        [Btn("✍️ پاسخ", callback_data=f"reply:{mid}", style="primary"), Btn("👁 دیدم", callback_data=f"seen:{mid}", style="success")],
-        [Btn("🚫 بلاک", callback_data=f"block:{mid}", style="danger"), Btn("⚠️ گزارش", callback_data=f"report:{mid}", style="danger")],
+        [Btn("✍️ پاسخ", callback_data=f"reply:{mid}"), Btn("👁 دیدم", callback_data=f"seen:{mid}")],
+        [Btn("🚫 بلاک", callback_data=f"block:{mid}"), Btn("⚠️ گزارش", callback_data=f"report:{mid}")],
     ])
 
 
@@ -123,7 +136,9 @@ def admin_kb(uid):
         [Btn("📊 آمار", callback_data="a:stats"), Btn("📣 پیام همگانی", callback_data="a:broadcast")],
         [Btn("⛔️ مسدود کردن", callback_data="a:ban"), Btn("✅ رفع مسدودی", callback_data="a:unban")],
         [Btn("⚠️ گزارش‌ها", callback_data="a:reports"), Btn("📢 عضویت اجباری", callback_data="a:channels")],
-        [Btn("🎨 رنگ دکمه‌ها", callback_data="a:buttoncolors")],
+        [Btn("🎛 تغییر دکمه‌ها", callback_data="a:buttons")],
+        [Btn("⏸ خاموش کردن ربات" if bot_enabled() else "▶️ روشن کردن ربات",
+             callback_data="a:togglebot")],
     ]
     if uid == OWNER_ID:
         rows.append([Btn("➕ افزودن ادمین", callback_data="a:addadmin"),
@@ -151,6 +166,9 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_user(uid)["banned"]:
         await context.bot.send_message(uid, "⛔️ حساب شما مسدود شده است.")
         return False
+    if not bot_enabled() and not is_admin(uid):
+        await context.bot.send_message(uid, "🛠 ربات موقتاً خاموشه و در حال به‌روزرسانیه. بعداً دوباره سر بزن.")
+        return False
     if not is_admin(uid):
         missing = await missing_channels(context.bot, uid)
         if missing:
@@ -173,15 +191,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("state", None)
     code = context.user_data.pop("pending", None)
     if partner_of(uid):
-        await update.message.reply_text("اول چت تصادفی را تمام کن.", reply_markup=end_kb())
+        await update.message.reply_text("اول چت تصادفی را تمام کن.", reply_markup=CHAT_KB)
         return
     q("DELETE FROM queue WHERE user=?", uid)
     if not code:
-        await update.message.reply_text(
-            "🖤 به دنیای چت ناشناس خوش اومدی!\n\n"
-            "اینجا می‌تونی بدون اینکه هویتت مشخص بشه پیام بفرستی،\n"
-            "از لینک اختصاصی خودت پیام ناشناس بگیری یا با یک نفر تصادفی چت کنی.\n\n"
-            "✨ آماده‌ای؟ از دکمه‌های پایین شروع کن.", reply_markup=main_kb(uid))
+        await update.message.reply_text("🖤 به دنیای چت ناشناس خوش اومدی!\\n\\nاینجا می‌تونی بدون معرفی خودت پیام ناشناس بفرستی و دریافت کنی، یا با یک نفر به‌صورت تصادفی آشنا بشی.\\n\\n✨ از دکمه‌های پایین شروع کن.", reply_markup=main_kb(uid))
         return
     target = one("SELECT * FROM users WHERE code=?", code)
     if not target:
@@ -194,7 +208,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = ("send", target["id"])
         await update.message.reply_text(
             "💌 پیامت رو بنویس (متن، عکس، ویس، ویدیو، استیکر...). ناشناس می‌رسه.",
-            reply_markup=cancel_kb())
+            reply_markup=CANCEL_KB)
         return
     await update.message.reply_text(text, reply_markup=main_kb(uid))
 
@@ -215,40 +229,107 @@ async def deliver(context, sender, recipient, src_msg, buttons=True):
     return mid
 
 
+def find_partner(context, uid):
+    """اول کسی که در صف منتظر است، وگرنه یک کاربر تصادفی که حالت جهانی‌اش روشن است."""
+    allowed = """ AND u.id!=? AND u.banned=0
+        AND u.id NOT IN (SELECT user FROM pairs)
+        AND u.id NOT IN (SELECT blocked FROM blocks WHERE owner=?)
+        AND u.id NOT IN (SELECT owner FROM blocks WHERE blocked=?)"""
+    row = one("SELECT u.id FROM queue JOIN users u ON u.id=queue.user WHERE 1" + allowed
+              + " ORDER BY RANDOM() LIMIT 1", uid, uid, uid)
+    if row:
+        return row["id"]
+    rows = db.execute("SELECT u.id FROM users u WHERE u.global_mode=1" + allowed
+                      + " ORDER BY RANDOM()", (uid, uid, uid)).fetchall()
+    for row in rows:
+        # کسی که وسط نوشتن پیام خصوصی است وصل نشود تا پیامش به غریبه نرسد
+        if not context.application.user_data.get(row["id"], {}).get("state"):
+            return row["id"]
+    return None
+
+
 async def join_random(update, context):
     uid = update.effective_user.id
-    if partner_of(uid):
-        return
-    other = one("""SELECT user FROM queue WHERE user!=?
-                   AND user NOT IN (SELECT blocked FROM blocks WHERE owner=?)
-                   AND user NOT IN (SELECT owner FROM blocks WHERE blocked=?)
-                   AND user NOT IN (SELECT id FROM users WHERE banned=1) LIMIT 1""", uid, uid, uid)
-    if not other:
-        q("INSERT OR IGNORE INTO queue VALUES(?)", uid)
-        await update.message.reply_text("⏳ دنبال یه نفر می‌گردم...", reply_markup=end_kb())
-        return
-    pid = other["user"]
-    q("DELETE FROM queue WHERE user IN (?,?)", uid, pid)
-    q("INSERT OR REPLACE INTO pairs VALUES(?,?)", uid, pid)
-    q("INSERT OR REPLACE INTO pairs VALUES(?,?)", pid, uid)
-    for user in (uid, pid):
-        context.application.user_data[user].pop("state", None)
+    while not partner_of(uid):
+        pid = find_partner(context, uid)
+        if not pid:
+            q("INSERT OR IGNORE INTO queue VALUES(?)", uid)
+            await update.message.reply_text("⏳ دنبال یه نفر می‌گردم...", reply_markup=WAIT_KB)
+            return
+        # جفت قبل از ارسال ثبت می‌شود تا کس دیگری هم‌زمان او را نگیرد
+        q("DELETE FROM queue WHERE user IN (?,?)", uid, pid)
+        q("DELETE FROM reveals WHERE user IN (?,?)", uid, pid)
+        q("INSERT OR REPLACE INTO pairs VALUES(?,?)", uid, pid)
+        q("INSERT OR REPLACE INTO pairs VALUES(?,?)", pid, uid)
         try:
             await context.bot.send_message(
-                user, "✅ وصل شدی! برای گزارش طرف مقابل /report بزن.", reply_markup=end_kb())
-        except TelegramError:
-            pass
+                pid, "✅ یه نفر بهت وصل شد! برای گزارش /report بزن.", reply_markup=CHAT_KB)
+        except TelegramError as e:
+            # مثلا ربات را بلاک کرده؛ از لیست خارجش کن و سراغ نفر بعدی برو
+            logging.info("partner unreachable: %s", e)
+            q("DELETE FROM pairs WHERE user IN (?,?)", uid, pid)
+            if isinstance(e, Forbidden):
+                q("UPDATE users SET global_mode=0 WHERE id=?", pid)
+                continue
+            await update.message.reply_text("وصل نشد، دوباره امتحان کن.", reply_markup=main_kb(uid))
+            return
+        context.user_data.pop("state", None)
+        await update.message.reply_text(
+            "✅ وصل شدی! برای گزارش طرف مقابل /report بزن.", reply_markup=CHAT_KB)
 
 
 async def end_random(context, uid):
     pid = partner_of(uid)
     q("DELETE FROM queue WHERE user=?", uid)
     q("DELETE FROM pairs WHERE user IN (?,?)", uid, pid or uid)
+    q("DELETE FROM reveals WHERE user IN (?,?)", uid, pid or uid)
     for user in filter(None, (uid, pid)):
         try:
             await context.bot.send_message(user, "چت تموم شد.", reply_markup=main_kb(user))
         except TelegramError:
             pass
+
+
+async def reveal(update, context):
+    """آیدی‌ها فقط وقتی رد و بدل می‌شوند که هر دو طرف همین چت خواسته باشند."""
+    uid = update.effective_user.id
+    msg = update.message
+    pid = partner_of(uid)
+    if not pid:
+        await msg.reply_text("رونمایی فقط وسط چت تصادفیه.", reply_markup=main_kb(uid))
+        return
+    mine = update.effective_user.username
+    if not mine:
+        await msg.reply_text("برای رونمایی اول تو تنظیمات تلگرام یه آیدی (username) بساز، "
+                             "بعد دوباره بزن.", reply_markup=CHAT_KB)
+        return
+    agreed = "SELECT 1 FROM reveals WHERE user=? AND partner=?"
+    # پیام یکسان است تا معلوم نشود طرف مقابل زده یا نه
+    waiting = "🤫 ثبت شد. اگه طرف مقابل هم بزنه، آیدی‌ها برای هر دو فرستاده می‌شه."
+    already = one(agreed, uid, pid) is not None
+    q("INSERT OR REPLACE INTO reveals VALUES(?,?)", uid, pid)
+    if not one(agreed, pid, uid):
+        await msg.reply_text(waiting, reply_markup=CHAT_KB)
+        return
+    if already:
+        await msg.reply_text("آیدی‌ها قبلاً رد و بدل شده.", reply_markup=CHAT_KB)
+        return
+    try:
+        theirs = (await context.bot.get_chat(pid)).username
+        if not theirs:
+            # طرف مقابل آیدی‌اش را برداشته؛ باید دوباره موافقت کند
+            q("DELETE FROM reveals WHERE user=?", pid)
+            await context.bot.send_message(
+                pid, "برای رونمایی آیدی لازمه. بسازش و دوباره دکمه رو بزن.", reply_markup=CHAT_KB)
+            await msg.reply_text(waiting, reply_markup=CHAT_KB)
+            return
+        text = "🎉 هر دو خواستید!\nآیدی طرف مقابل: @"
+        await context.bot.send_message(pid, text + mine, reply_markup=CHAT_KB)
+        await context.bot.send_message(uid, text + theirs, reply_markup=CHAT_KB)
+    except TelegramError as e:
+        logging.warning("reveal failed: %s", e)
+        q("DELETE FROM reveals WHERE user=?", uid)
+        await msg.reply_text("رونمایی انجام نشد، دوباره بزن.", reply_markup=CHAT_KB)
 
 
 async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -262,6 +343,88 @@ async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q("INSERT OR IGNORE INTO blocks VALUES(?,?)", uid, pid)
     await update.message.reply_text("گزارش ثبت شد.")
     await end_random(context, uid)
+
+
+# ---------- مدیریت دکمه‌ها ----------
+def label_taken(text):
+    used = {globals()[k] for k in LABEL_KEYS}
+    used |= {b["text"] for b in db.execute("SELECT text FROM buttons")}
+    return text in used
+
+
+def bad_label(text):
+    return not text or len(text) > 40 or "\n" in text or text.startswith("/") or label_taken(text)
+
+
+async def button_input(update, context, action):
+    """مرحله‌های ساخت و ویرایش دکمه."""
+    uid = update.effective_user.id
+    msg = update.message
+    text = (msg.text or "").strip()
+    kind, ref = action
+    if kind in ("btn_name", "btn_rename") and bad_label(text):
+        context.user_data["state"] = ("admin", action)
+        await msg.reply_text("یه اسم متنی و غیرتکراری تا ۴۰ حرف بفرست.", reply_markup=CANCEL_KB)
+        return
+    if kind == "btn_name":
+        context.user_data["state"] = ("admin", ("btn_new", text))
+        await msg.reply_text("حالا جواب این دکمه رو بفرست (متن، عکس، ویس...). "
+                             "بعداً این پیام رو پاک نکن.", reply_markup=CANCEL_KB)
+        return
+    if kind == "btn_new":
+        if label_taken(ref):
+            result = "این اسم قبلاً استفاده شده."
+        else:
+            q("INSERT INTO buttons(text, chat, msg) VALUES(?,?,?)", ref, uid, msg.message_id)
+            result = "✅ دکمه ساخته شد."
+    elif kind == "btn_answer":
+        q("UPDATE buttons SET chat=?, msg=? WHERE id=?", uid, msg.message_id, ref)
+        result = "✅ جواب عوض شد."
+    else:
+        if ref in LABEL_KEYS:
+            q("INSERT OR REPLACE INTO labels VALUES(?,?)", ref, text)
+            load_labels()
+            if ref in ("B_END", "B_REVEAL"):
+                active = [(r["user"], CHAT_KB) for r in db.execute("SELECT user FROM pairs").fetchall()]
+                active += [(r["user"], WAIT_KB) for r in db.execute("SELECT user FROM queue").fetchall()]
+                for user, keyboard in active:
+                    try:
+                        await context.bot.send_message(user, "دکمه‌ها به‌روز شد.", reply_markup=keyboard)
+                    except TelegramError:
+                        pass
+        else:
+            q("UPDATE buttons SET text=? WHERE id=?", text, int(ref))
+        result = "✅ اسم دکمه عوض شد."
+    await msg.reply_text(result, reply_markup=main_kb(uid))
+
+
+async def button_menu(context, uid, value):
+    async def say(text, rows=None):
+        await context.bot.send_message(uid, text, reply_markup=Markup(rows) if rows else None)
+
+    async def ask(state, text):
+        context.user_data["state"] = ("admin", state)
+        await context.bot.send_message(uid, text, reply_markup=CANCEL_KB)
+
+    custom = db.execute("SELECT * FROM buttons ORDER BY id").fetchall()
+    op, _, ref = value.partition(":")
+    if op == "add":
+        await ask(("btn_name", None), "اسم دکمه جدید:")
+    elif op in ("ren", "ans", "del") and not ref:
+        items = [(str(b["id"]), b["text"]) for b in custom]
+        if op == "ren":
+            items = [(k, globals()[k]) for k in LABEL_KEYS] + items
+        if items:
+            await say("کدوم دکمه؟", [[Btn(t, callback_data=f"b:{op}:{k}")] for k, t in items])
+        else:
+            await say("هنوز دکمه‌ای نساختی.")
+    elif op == "ren":
+        await ask(("btn_rename", ref), "اسم جدید:")
+    elif op == "ans":
+        await ask(("btn_answer", int(ref)), "جواب جدید رو بفرست:")
+    elif op == "del":
+        q("DELETE FROM buttons WHERE id=?", int(ref))
+        await context.bot.send_message(uid, "🗑 حذف شد.", reply_markup=main_kb(uid))
 
 
 async def broadcast(context, admin, src_msg):
@@ -284,6 +447,9 @@ async def broadcast(context, admin, src_msg):
 async def admin_input(update, context, action):
     uid = update.effective_user.id
     text = (update.message.text or "").strip()
+    if isinstance(action, tuple):
+        await button_input(update, context, action)
+        return
     if action == "broadcast":
         context.application.create_task(broadcast(context, uid, update.message.message_id))
         result = "در حال ارسال..."
@@ -332,11 +498,35 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await end_random(context, uid)
         return
 
+    if text == B_REVEAL:
+        await reveal(update, context)
+        return
+
     pid = partner_of(uid)
     if not pid:
         if text == B_CANCEL:
             data.pop("state", None)
             await msg.reply_text("لغو شد.", reply_markup=main_kb(uid))
+            return
+        if text in (B_GLOBAL_ON, B_GLOBAL_OFF):
+            data.pop("state", None)
+            q("DELETE FROM queue WHERE user=?", uid)
+            # دکمه وضعیت فعلی را نشان می‌دهد؛ زدنش آن را برعکس می‌کند
+            enable = text == B_GLOBAL_OFF
+            q("UPDATE users SET global_mode=? WHERE id=?", int(enable), uid)
+            await msg.reply_text(
+                "🌍 حالت جهانی روشن شد. هرکی چت تصادفی بزنه ممکنه ناشناس بهت وصل بشه."
+                if enable else "حالت جهانی خاموش شد.", reply_markup=main_kb(uid))
+            return
+        custom = one("SELECT * FROM buttons WHERE text=?", text) if text else None
+        if custom:
+            data.pop("state", None)
+            q("DELETE FROM queue WHERE user=?", uid)
+            try:
+                await context.bot.copy_message(
+                    uid, custom["chat"], custom["msg"], reply_markup=main_kb(uid))
+            except TelegramError:
+                await msg.reply_text("جواب این دکمه در دسترس نیست.", reply_markup=main_kb(uid))
             return
         if text in (B_LINK, B_RANDOM, B_SETTINGS, B_HELP, B_ADMIN):
             data.pop("state", None)
@@ -357,7 +547,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if text == B_HELP:
             await msg.reply_text("لینکت رو پخش کن تا بقیه ناشناس بهت پیام بدن. "
-                                 "زیر هر پیام می‌تونی پاسخ بدی، بلاک یا گزارش کنی.")
+                                 "زیر هر پیام می‌تونی پاسخ بدی، بلاک یا گزارش کنی.\n"
+                                 "🌍 با روشن کردن حالت جهانی، بقیه از چت تصادفی می‌تونن بهت وصل بشن.\n"
+                                 "🎭 رونمایی: فقط اگه هر دو طرف بزنن، آیدی‌ها رد و بدل می‌شه.")
             return
         if text == B_ADMIN and is_admin(uid):
             await msg.reply_text("🛠 پنل مدیریت", reply_markup=admin_kb(uid))
@@ -419,7 +611,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 note = "اول چت تصادفی رو تموم کن."
             else:
                 context.user_data["state"] = ("reply", m["id"])
-                await say("پاسخت رو بنویس:", reply_markup=cancel_kb())
+                await say("پاسخت رو بنویس:", reply_markup=CANCEL_KB)
         elif action == "seen":
             if not m["seen"]:
                 q("UPDATE messages SET seen=1 WHERE id=?", m["id"])
@@ -446,27 +638,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q("DELETE FROM blocks WHERE owner=?", uid)
             note = "همه رفع بلاک شدن."
     elif action == "a" and is_admin(uid):
-        if value == "buttoncolors":
-            await say("🎨 تنظیم رنگ دکمه‌ها\n\nدکمه‌ای که می‌خوای رنگش رو عوض کنی انتخاب کن:", reply_markup=button_color_kb())
-        elif value.startswith("pickcolor:"):
-            key = value.split(":", 1)[1]
-            if key not in BUTTON_LABELS:
-                note = "دکمه معتبر نیست."
-            else:
-                colors = Markup([[
-                    Btn("🔵 آبی", callback_data=f"a:setcolor:{key}:primary"),
-                    Btn("🟢 سبز", callback_data=f"a:setcolor:{key}:success"),
-                    Btn("🔴 قرمز", callback_data=f"a:setcolor:{key}:danger"),
-                ]])
-                await say(f"رنگ جدید برای «{BUTTON_LABELS[key]}» رو انتخاب کن:", reply_markup=colors)
-        elif value.startswith("setcolor:"):
-            parts = value.split(":")
-            if len(parts) == 3 and parts[1] in BUTTON_LABELS and parts[2] in BUTTON_COLORS:
-                q("INSERT OR REPLACE INTO button_styles(key, style) VALUES(?,?)", parts[1], parts[2])
-                note = f"رنگ «{BUTTON_LABELS[parts[1]]}» روی {BUTTON_COLORS[parts[2]]} تنظیم شد."
-                await say(note, reply_markup=main_kb(uid))
-            else:
-                note = "تنظیم رنگ نامعتبره."
+        if value == "togglebot":
+            new_state = not bot_enabled()
+            set_bot_enabled(new_state)
+            note = "ربات روشن شد؛ کاربران می‌تونن دوباره استفاده کنن." if new_state else "ربات خاموش شد؛ فقط ادمین‌ها دسترسی دارن."
+            await say("▶️ ربات روشنه." if new_state else "⏸ ربات خاموشه.",
+                      reply_markup=admin_kb(uid))
         else:
             prompts = {"broadcast": "پیام همگانی رو بفرست:", "ban": "آیدی عددی کاربر:",
                        "unban": "آیدی عددی کاربر:", "addadmin": "آیدی عددی ادمین جدید:",
@@ -480,7 +657,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     note = "اول چت تصادفی رو تموم کن."
                 else:
                     context.user_data["state"] = ("admin", value)
-                    await say(prompts[value], reply_markup=cancel_kb())
+                    await say(prompts[value], reply_markup=CANCEL_KB)
+            elif value == "buttons":
+                await say("🎛 دکمه‌ها", reply_markup=Markup([
+                    [Btn("➕ دکمه جدید", callback_data="b:add"), Btn("✏️ تغییر اسم", callback_data="b:ren")],
+                    [Btn("💬 تغییر جواب", callback_data="b:ans"), Btn("🗑 حذف", callback_data="b:del")]]))
             elif value == "stats":
                 count = lambda sql: one(sql)[0]
                 await say(f"👤 کاربران: {count('SELECT COUNT(*) FROM users')}\n"
@@ -506,6 +687,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         await context.bot.copy_message(uid, m["sender"], m["src_msg"], reply_markup=buttons)
                     except TelegramError:
                         await say(f"گزارش #{m['id']} (متن در دسترس نیست)", reply_markup=buttons)
+    elif action == "b" and is_admin(uid):
+        if partner_of(uid):
+            note = "اول چت تصادفی رو تموم کن."
+        else:
+            await button_menu(context, uid, value)
     elif action == "r" and is_admin(uid):
         verdict, mid = value.split(":")
         m = one("SELECT * FROM messages WHERE id=?", int(mid))
