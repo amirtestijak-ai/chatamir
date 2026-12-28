@@ -50,6 +50,19 @@ if "global_mode" not in [c["name"] for c in db.execute("PRAGMA table_info(users)
     db.execute("ALTER TABLE users ADD COLUMN global_mode INTEGER DEFAULT 0")
     db.commit()
 
+# سازگاری با دیتابیس‌های قدیمی که جدول button_styles ستون button_key نداشتند
+_style_columns = [c["name"] for c in db.execute("PRAGMA table_info(button_styles)")]
+if "button_key" not in _style_columns:
+    # اگر جدول قدیمی ستون key و style داشته باشد، تنظیمات قبلی را منتقل می‌کنیم.
+    if "key" in _style_columns and "style" in _style_columns:
+        db.execute("ALTER TABLE button_styles RENAME TO button_styles_legacy")
+        db.execute("CREATE TABLE button_styles(button_key TEXT PRIMARY KEY, style TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO button_styles(button_key, style) SELECT key, style FROM button_styles_legacy")
+    else:
+        db.execute("ALTER TABLE button_styles RENAME TO button_styles_legacy")
+        db.execute("CREATE TABLE button_styles(button_key TEXT PRIMARY KEY, style TEXT NOT NULL)")
+    db.commit()
+
 
 def q(sql, *args):
     cur = db.execute(sql, args)
