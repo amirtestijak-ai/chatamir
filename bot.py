@@ -14,7 +14,7 @@ import sqlite3
 import time
 
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
-from telegram import ReplyKeyboardMarkup, Update
+from telegram import KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS channels(username TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS bot_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO bot_settings(key, value) VALUES('enabled', '1');
 CREATE TABLE IF NOT EXISTS labels(key TEXT PRIMARY KEY, text TEXT);
+CREATE TABLE IF NOT EXISTS button_styles(button_key TEXT PRIMARY KEY, style TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS buttons(
   id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT UNIQUE, chat INTEGER, msg INTEGER);
 """)
@@ -100,13 +101,24 @@ LABEL_KEYS = ("B_REVEAL", "B_LINK", "B_RANDOM", "B_GLOBAL_ON", "B_GLOBAL_OFF", "
               "B_HELP", "B_ADMIN", "B_CANCEL", "B_END")
 
 
+def styled_button(button_key, text):
+    row = one("SELECT style FROM button_styles WHERE button_key=?", button_key)
+    return KeyboardButton(text, style=row["style"] if row else None)
+
+
 def main_kb(uid):
-    glob = B_GLOBAL_ON if get_user(uid)["global_mode"] else B_GLOBAL_OFF
-    rows = [[B_LINK, B_RANDOM], [glob], [B_SETTINGS, B_HELP]]
-    custom = [b["text"] for b in db.execute("SELECT text FROM buttons ORDER BY id")]
-    rows += [custom[i:i + 2] for i in range(0, len(custom), 2)]
+    glob_key = "B_GLOBAL_ON" if get_user(uid)["global_mode"] else "B_GLOBAL_OFF"
+    glob = B_GLOBAL_ON if glob_key == "B_GLOBAL_ON" else B_GLOBAL_OFF
+    rows = [
+        [styled_button("B_LINK", B_LINK), styled_button("B_RANDOM", B_RANDOM)],
+        [styled_button(glob_key, glob)],
+        [styled_button("B_SETTINGS", B_SETTINGS), styled_button("B_HELP", B_HELP)],
+    ]
+    custom = db.execute("SELECT id, text FROM buttons ORDER BY id").fetchall()
+    custom_buttons = [styled_button(f"custom_{b['id']}", b["text"]) for b in custom]
+    rows += [custom_buttons[i:i + 2] for i in range(0, len(custom_buttons), 2)]
     if is_admin(uid):
-        rows.append([B_ADMIN])
+        rows.append([styled_button("B_ADMIN", B_ADMIN)])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
@@ -116,9 +128,10 @@ def load_labels():
     for row in db.execute("SELECT key, text FROM labels").fetchall():
         if row["key"] in LABEL_KEYS:
             globals()[row["key"]] = row["text"]
-    CANCEL_KB = ReplyKeyboardMarkup([[B_CANCEL]], resize_keyboard=True)
-    WAIT_KB = ReplyKeyboardMarkup([[B_END]], resize_keyboard=True)  # در صف انتظار
-    CHAT_KB = ReplyKeyboardMarkup([[B_REVEAL], [B_END]], resize_keyboard=True)  # وسط چت
+    CANCEL_KB = ReplyKeyboardMarkup([[styled_button("B_CANCEL", B_CANCEL)]], resize_keyboard=True)
+    WAIT_KB = ReplyKeyboardMarkup([[styled_button("B_END", B_END)]], resize_keyboard=True)
+    CHAT_KB = ReplyKeyboardMarkup([[styled_button("B_REVEAL", B_REVEAL)],
+                                   [styled_button("B_END", B_END)]], resize_keyboard=True)
 
 
 load_labels()
@@ -137,6 +150,7 @@ def admin_kb(uid):
         [Btn("⛔️ مسدود کردن", callback_data="a:ban"), Btn("✅ رفع مسدودی", callback_data="a:unban")],
         [Btn("⚠️ گزارش‌ها", callback_data="a:reports"), Btn("📢 عضویت اجباری", callback_data="a:channels")],
         [Btn("🎛 تغییر دکمه‌ها", callback_data="a:buttons")],
+        [Btn("🎨 تغییر رنگ دکمه‌ها", callback_data="a:colors")],
         [Btn("⏸ خاموش کردن ربات" if bot_enabled() else "▶️ روشن کردن ربات",
              callback_data="a:togglebot")],
     ]
@@ -427,6 +441,23 @@ async def button_menu(context, uid, value):
         await context.bot.send_message(uid, "🗑 حذف شد.", reply_markup=main_kb(uid))
 
 
+async def color_menu(context, uid, key=None):
+    if key is None:
+        items = [(k, globals()[k]) for k in LABEL_KEYS]
+        items += [(f"custom_{b['id']}", b["text"])
+                  for b in db.execute("SELECT id, text FROM buttons ORDER BY id").fetchall()]
+        rows = [[Btn(name, callback_data=f"a:color:{button_key}")] for button_key, name in items]
+        await context.bot.send_message(uid, "🎨 رنگ کدوم دکمه رو تغییر بدم؟", reply_markup=Markup(rows))
+        return
+    current = one("SELECT style FROM button_styles WHERE button_key=?", key)
+    current_style = current["style"] if current else "default"
+    choices = [("🔵 آبی", "primary"), ("🟢 سبز", "success"),
+               ("🔴 قرمز", "danger"), ("⚪ پیش‌فرض", "default")]
+    rows = [[Btn(("✅ " if style == current_style else "") + title,
+                 callback_data=f"c:{key}:{style}")] for title, style in choices]
+    await context.bot.send_message(uid, "رنگ جدید این دکمه رو انتخاب کن:", reply_markup=Markup(rows))
+
+
 async def broadcast(context, admin, src_msg):
     sent = 0
     for row in db.execute("SELECT id FROM users WHERE banned=0").fetchall():
@@ -644,6 +675,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             note = "ربات روشن شد؛ کاربران می‌تونن دوباره استفاده کنن." if new_state else "ربات خاموش شد؛ فقط ادمین‌ها دسترسی دارن."
             await say("▶️ ربات روشنه." if new_state else "⏸ ربات خاموشه.",
                       reply_markup=admin_kb(uid))
+        elif value == "colors":
+            await color_menu(context, uid)
+        elif value.startswith("color:"):
+            await color_menu(context, uid, value.split(":", 1)[1])
         else:
             prompts = {"broadcast": "پیام همگانی رو بفرست:", "ban": "آیدی عددی کاربر:",
                        "unban": "آیدی عددی کاربر:", "addadmin": "آیدی عددی ادمین جدید:",
@@ -692,6 +727,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             note = "اول چت تصادفی رو تموم کن."
         else:
             await button_menu(context, uid, value)
+    elif action == "c" and is_admin(uid):
+        key, style = value.rsplit(":", 1)
+        if style == "default":
+            q("DELETE FROM button_styles WHERE button_key=?", key)
+        elif style in ("primary", "success", "danger"):
+            q("INSERT OR REPLACE INTO button_styles(button_key, style) VALUES(?,?)", key, style)
+        await say("✅ رنگ ذخیره شد. برای دیدن رنگ جدید /start رو بزن.")
     elif action == "r" and is_admin(uid):
         verdict, mid = value.split(":")
         m = one("SELECT * FROM messages WHERE id=?", int(mid))
