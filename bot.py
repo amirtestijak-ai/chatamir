@@ -222,11 +222,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     q("DELETE FROM queue WHERE user=?", uid)
     if not code:
-        await update.message.reply_text("به دنیای ناشناس‌ها خوش اومدی! 🌟
-
-اینجا می‌تونی بدون معرفی خودت گفتگو کنی، پیام بفرستی و با افراد جدید آشنا بشی.
-
-شروع آشنایی فقط یه کلیک فاصله داره. 🖤", reply_markup=main_kb(uid))
+        await update.message.reply_text(
+            "<b>به دنیای ناشناس‌ها خوش اومدی! 🌟</b>\n\n"
+            "اینجا می‌تونی بدون معرفی خودت گفتگو کنی، پیام بفرستی و با افراد جدید آشنا بشی.\n\n"
+            "شروع آشنایی فقط یه کلیک فاصله داره.",
+            reply_markup=main_kb(uid),
+            parse_mode="HTML",
+        )
         return
     target = one("SELECT * FROM users WHERE code=?", code)
     if not target:
